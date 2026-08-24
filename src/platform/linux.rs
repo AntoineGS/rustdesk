@@ -1556,6 +1556,14 @@ pub fn is_installed() -> bool {
     }
 }
 
+fn set_nonempty_env_value(slot: &mut String, val_bytes: &[u8]) -> bool {
+    if !slot.is_empty() || val_bytes.is_empty() {
+        return false;
+    }
+    *slot = String::from_utf8_lossy(val_bytes).into_owned();
+    true
+}
+
 /// Get multiple environment variables from a process matching the given criteria.
 /// This version reads /proc directly instead of spawning shell commands.
 ///
@@ -1662,8 +1670,7 @@ fn get_envs<'a>(
                 continue;
             };
             if let Some(slot) = found.get_mut(key) {
-                if slot.is_empty() {
-                    *slot = String::from_utf8_lossy(val_bytes).into_owned();
+                if set_nonempty_env_value(slot, val_bytes) {
                     found_count += 1;
 
                     if let Some(&idx) = name_indices.get(key) {
@@ -1689,6 +1696,21 @@ fn get_envs<'a>(
     }
 
     best
+}
+
+#[cfg(test)]
+mod env_value_tests {
+    use super::*;
+
+    #[test]
+    fn empty_env_value_does_not_count_as_found() {
+        let mut slot = String::new();
+
+        assert!(!set_nonempty_env_value(&mut slot, b""));
+        assert!(slot.is_empty());
+        assert!(set_nonempty_env_value(&mut slot, b":1"));
+        assert_eq!(slot, ":1");
+    }
 }
 
 /// Deprecated: Use `get_envs` instead.
@@ -1957,6 +1979,22 @@ mod desktop {
     const ENV_KEY_WAYLAND_DISPLAY: &str = "WAYLAND_DISPLAY";
     const ENV_KEY_DBUS_SESSION_BUS_ADDRESS: &str = "DBUS_SESSION_BUS_ADDRESS";
 
+    fn xwayland_env_complete(display: &str, xauth: &str, wl_display: &str, dbus: &str) -> bool {
+        !display.is_empty() && (!xauth.is_empty() || (!wl_display.is_empty() && !dbus.is_empty()))
+    }
+
+    fn should_use_authenticated_xwayland_fallback(
+        display: &str,
+        xauth: &str,
+        wl_display: &str,
+        dbus: &str,
+        fallback_display: &str,
+        fallback_xauth: &str,
+    ) -> bool {
+        !xwayland_env_complete(display, xauth, wl_display, dbus)
+            && xwayland_env_complete(fallback_display, fallback_xauth, "", "")
+    }
+
     #[derive(Debug, Clone, Default)]
     pub struct Desktop {
         pub sid: String,
@@ -2014,23 +2052,57 @@ mod desktop {
 
         fn get_display_xauth_xwayland(&mut self) {
             let tray = format!("{} +--tray", crate::get_app_name().to_lowercase());
+            let process_pat = [
+                XDG_DESKTOP_PORTAL,
+                XWAYLAND,
+                IBUS_DAEMON,
+                GNOME_GOA_DAEMON,
+                PLASMA_KDED,
+                tray.as_str(),
+            ]
+            .join("|");
             for _ in 1..=10 {
-                let display_proc = vec![
-                    XDG_DESKTOP_PORTAL,
-                    XWAYLAND,
-                    IBUS_DAEMON,
-                    GNOME_GOA_DAEMON,
-                    PLASMA_KDED,
-                    tray.as_str(),
-                ];
-                for proc in display_proc {
-                    self.display = get_env(ENV_KEY_DISPLAY, &self.uid, proc);
-                    self.xauth = get_env(ENV_KEY_XAUTHORITY, &self.uid, proc);
-                    self.wl_display = get_env(ENV_KEY_WAYLAND_DISPLAY, &self.uid, proc);
-                    self.dbus = get_env(ENV_KEY_DBUS_SESSION_BUS_ADDRESS, &self.uid, proc);
-                    if !self.display.is_empty() && !self.xauth.is_empty() {
-                        return;
-                    }
+                let mut envs = get_envs(
+                    &self.uid,
+                    &process_pat,
+                    &[
+                        ENV_KEY_DISPLAY,
+                        ENV_KEY_XAUTHORITY,
+                        ENV_KEY_WAYLAND_DISPLAY,
+                        ENV_KEY_DBUS_SESSION_BUS_ADDRESS,
+                    ],
+                );
+                self.display = envs.remove(ENV_KEY_DISPLAY).unwrap_or_default();
+                self.xauth = envs.remove(ENV_KEY_XAUTHORITY).unwrap_or_default();
+                self.wl_display = envs.remove(ENV_KEY_WAYLAND_DISPLAY).unwrap_or_default();
+                self.dbus = envs
+                    .remove(ENV_KEY_DBUS_SESSION_BUS_ADDRESS)
+                    .unwrap_or_default();
+                if xwayland_env_complete(&self.display, &self.xauth, &self.wl_display, &self.dbus) {
+                    return;
+                }
+                let mut authenticated = get_envs(
+                    &self.uid,
+                    &process_pat,
+                    &[ENV_KEY_DISPLAY, ENV_KEY_XAUTHORITY],
+                );
+                let fallback_display = authenticated.remove(ENV_KEY_DISPLAY).unwrap_or_default();
+                let fallback_xauth = authenticated
+                    .remove(ENV_KEY_XAUTHORITY)
+                    .unwrap_or_default();
+                if should_use_authenticated_xwayland_fallback(
+                    &self.display,
+                    &self.xauth,
+                    &self.wl_display,
+                    &self.dbus,
+                    &fallback_display,
+                    &fallback_xauth,
+                ) {
+                    self.display = fallback_display;
+                    self.xauth = fallback_xauth;
+                    self.wl_display.clear();
+                    self.dbus.clear();
+                    return;
                 }
                 sleep_millis(300);
             }
@@ -2321,6 +2393,49 @@ mod desktop {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn xwayland_env_accepts_xauthority() {
+            assert!(xwayland_env_complete(
+                ":1",
+                "/run/user/1000/Xauthority",
+                "",
+                ""
+            ));
+        }
+
+        #[test]
+        fn xwayland_env_accepts_authless_wayland_session() {
+            assert!(xwayland_env_complete(
+                ":1",
+                "",
+                "wayland-1",
+                "unix:path=/run/user/1000/bus",
+            ));
+        }
+
+        #[test]
+        fn xwayland_env_rejects_incomplete_session() {
+            assert!(!xwayland_env_complete(":1", "", "wayland-1", ""));
+            assert!(!xwayland_env_complete(
+                "",
+                "/run/user/1000/Xauthority",
+                "wayland-1",
+                "unix:path=/run/user/1000/bus",
+            ));
+        }
+
+        #[test]
+        fn xwayland_env_uses_authenticated_fallback_over_richer_invalid_candidate() {
+            assert!(should_use_authenticated_xwayland_fallback(
+                "",
+                "/run/user/1000/wrong-auth",
+                "wayland-1",
+                "unix:path=/run/user/1000/bus",
+                ":1",
+                "/run/user/1000/Xauthority",
+            ));
+        }
 
         #[test]
         fn test_desktop_env() {
