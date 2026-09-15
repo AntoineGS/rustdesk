@@ -46,6 +46,25 @@ impl Enigo {
     /// routes to `xdo`, and a null xdo context makes all of them silent no-ops. A caller
     /// installing custom devices knows better than the guess.
     pub fn set_is_x11(&mut self, is_x11: bool) {
+        if self.is_x11 == is_x11 {
+            return;
+        }
+
+        if is_x11 {
+            self.xdo.set_enabled(true);
+            if self.tfc.is_none() {
+                self.tfc = match TFC_Context::new() {
+                    Ok(ctx) => Some(ctx),
+                    Err(..) => {
+                        println!("kbd context error");
+                        None
+                    }
+                };
+            }
+        } else {
+            self.tfc = None;
+            self.xdo.set_enabled(false);
+        }
         self.is_x11 = is_x11;
     }
 
@@ -138,7 +157,7 @@ impl Default for Enigo {
             },
             custom_keyboard: None,
             custom_mouse: None,
-            xdo: EnigoXdo::default(),
+            xdo: EnigoXdo::new(is_x11),
         }
     }
 }
@@ -445,4 +464,68 @@ fn test_custom_mouse_dispatch_follows_is_x11() {
         1,
         "custom mouse was reached on the x11 branch"
     );
+}
+
+#[test]
+fn test_wayland_detection_skips_xdo_initialization() {
+    let en = Enigo::new();
+    if en.is_x11 {
+        return;
+    }
+
+    assert!(!en.is_x11);
+    assert!(!en.xdo.is_initialized());
+}
+
+#[test]
+fn test_set_is_x11_false_releases_x11_resources() {
+    let xdo = EnigoXdo::new(true);
+    let tfc = TFC_Context::new().ok();
+    if !xdo.is_initialized() && tfc.is_none() {
+        return;
+    }
+
+    let mut en = Enigo {
+        xdo,
+        is_x11: true,
+        tfc,
+        custom_keyboard: None,
+        custom_mouse: None,
+    };
+
+    en.set_is_x11(false);
+
+    assert!(!en.xdo.is_initialized());
+    assert!(en.tfc.is_none());
+}
+
+#[test]
+fn test_set_is_x11_true_reinitializes_x11_resources() {
+    let mut en = Enigo {
+        xdo: EnigoXdo::new(false),
+        is_x11: false,
+        tfc: None,
+        custom_keyboard: None,
+        custom_mouse: None,
+    };
+    let x11_available = EnigoXdo::new(true).is_initialized();
+    let tfc_available = TFC_Context::new().is_ok();
+
+    en.set_is_x11(true);
+
+    assert!(en.is_x11);
+    if x11_available {
+        assert!(en.xdo.is_initialized());
+    }
+    if tfc_available {
+        assert!(en.tfc.is_some());
+    }
+
+    en.set_is_x11(false);
+    assert!(!en.xdo.is_initialized());
+    assert!(en.tfc.is_none());
+
+    en.set_is_x11(false);
+    assert!(!en.xdo.is_initialized());
+    assert!(en.tfc.is_none());
 }

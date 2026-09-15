@@ -93,6 +93,12 @@ impl Default for EnigoXdo {
     /// If libxdo is not available, the xdo pointer will be null and all
     /// input operations will be no-ops.
     fn default() -> Self {
+        Self::new(true)
+    }
+}
+
+impl EnigoXdo {
+    fn create() -> *mut xdo_t {
         let xdo = unsafe { libxdo_sys::xdo_new(std::ptr::null()) };
         if xdo.is_null() {
             log::warn!("Failed to create xdo context, xdo functions will be disabled");
@@ -100,14 +106,47 @@ impl Default for EnigoXdo {
             log::info!("xdo context created successfully");
             check_x11_button_map();
         }
+        xdo
+    }
+
+    /// Create an XDO context only when X11 input is enabled.
+    pub(super) fn new(is_x11: bool) -> Self {
+        let xdo = if is_x11 {
+            Self::create()
+        } else {
+            std::ptr::null_mut()
+        };
         Self {
             xdo,
             delay: DEFAULT_DELAY,
         }
     }
-}
 
-impl EnigoXdo {
+    /// Enable or disable the XDO context while preserving the configured delay.
+    pub(super) fn set_enabled(&mut self, enabled: bool) {
+        if enabled {
+            if self.xdo.is_null() {
+                self.xdo = Self::create();
+            }
+        } else {
+            self.free();
+        }
+    }
+
+    fn free(&mut self) {
+        let xdo = std::mem::replace(&mut self.xdo, std::ptr::null_mut());
+        if !xdo.is_null() {
+            unsafe {
+                libxdo_sys::xdo_free(xdo);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_initialized(&self) -> bool {
+        !self.xdo.is_null()
+    }
+
     /// Get the delay per keypress in microseconds.
     ///
     /// Default value is 12000 (12ms). This is Linux-specific.
@@ -134,13 +173,21 @@ impl EnigoXdo {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::EnigoXdo;
+
+    #[test]
+    fn disabled_xdo_does_not_create_a_context() {
+        let xdo = EnigoXdo::new(false);
+
+        assert!(xdo.xdo.is_null());
+    }
+}
+
 impl Drop for EnigoXdo {
     fn drop(&mut self) {
-        if !self.xdo.is_null() {
-            unsafe {
-                libxdo_sys::xdo_free(self.xdo);
-            }
-        }
+        self.free();
     }
 }
 
